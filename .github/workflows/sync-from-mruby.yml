@@ -28,7 +28,6 @@ jobs:
         uses: actions/checkout@v6
         with:
           path: mruby-compiler2
-          submodules: recursive
 
       - name: Checkout mruby
         uses: actions/checkout@v6
@@ -50,20 +49,19 @@ jobs:
             exit 1
           fi
 
+          # An mruby ref that still has Prism as a submodule leaves lib/prism
+          # empty, and rsync --delete would remove the vendored copy here.
+          if [ ! -f "$SOURCE_DIR/lib/prism/REVISION" ]; then
+            echo "vendored Prism was not found in mruby checkout" >&2
+            exit 1
+          fi
+
           MRUBY_SHA="$(git -C ../mruby rev-parse HEAD)"
-          PRISM_SHA="$(git -C ../mruby ls-tree HEAD mrbgems/mruby-compiler/lib/prism | awk '{print $3}')"
 
           rsync -a --delete \
             --exclude='.git/' \
             --exclude='.github/' \
-            --exclude='.gitmodules' \
-            --exclude='lib/prism/' \
             "$SOURCE_DIR/" ./
-
-          if [ -n "$PRISM_SHA" ]; then
-            git -C lib/prism fetch origin "$PRISM_SHA"
-            git -C lib/prism checkout "$PRISM_SHA"
-          fi
 
           echo "mruby_sha=$MRUBY_SHA" >> "$GITHUB_OUTPUT"
           echo "mruby_short_sha=${MRUBY_SHA:0:12}" >> "$GITHUB_OUTPUT"
