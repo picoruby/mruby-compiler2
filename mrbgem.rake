@@ -69,7 +69,7 @@ MRuby::Gem::Specification.new('mruby-compiler') do |spec|
     src/serialize.c
     src/tokens.c
   ]
-  # Written where the build writes, not into lib/prism: a checkout is not
+  # Written where the build writes, not into vendor/prism: a checkout is not
   # the build's to change, and an out-of-source build left it holding the
   # generated sources. `build_root` rather than `build_dir` because every
   # target of the config reads the same ones, the mrbc sub-build included.

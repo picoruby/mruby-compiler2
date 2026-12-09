@@ -49,9 +49,9 @@ jobs:
             exit 1
           fi
 
-          # An mruby ref that still has Prism as a submodule leaves lib/prism
+          # An mruby ref that still has Prism as a submodule leaves vendor/prism
           # empty, and rsync --delete would remove the vendored copy here.
-          if [ ! -f "$SOURCE_DIR/lib/prism/REVISION" ]; then
+          if [ ! -f "$SOURCE_DIR/vendor/prism/REVISION" ]; then
             echo "vendored Prism was not found in mruby checkout" >&2
             exit 1
           fi
