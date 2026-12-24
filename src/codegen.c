@@ -6321,11 +6321,14 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
         codegen(s, subsequent, val);
         goto exit;
       }
+#ifndef MRC_CALL_NIL_P
+      /* `nil?` as a condition is a jump on nil, not a call */
       if (nint(predicate) == PM_CALL_NODE) {
         pm_call_node_t *n = (pm_call_node_t *)predicate;
         mrc_sym mid = n->name;
         mrc_sym sym_nil_p = MRC_SYM_2(nil_p);
-        if (mid == sym_nil_p && n->arguments == NULL) {
+        if (mid == sym_nil_p && n->arguments == NULL &&
+            !(n->base.flags & PM_CALL_NODE_FLAGS_SAFE_NAVIGATION)) {
           nil_p = TRUE;
           if (n->receiver) {
             codegen(s, (mrc_node *)n->receiver, VAL);
@@ -6337,6 +6340,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
           }
         }
       }
+#endif
       if (!nil_p) {
         codegen(s, predicate, VAL);
       }
