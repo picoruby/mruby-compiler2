@@ -132,6 +132,9 @@ typedef struct scope {
   mrc_irep *irep;
   mrc_pool_value *pool;
   mrc_sym *syms;
+  uint16_t *lit_index;     /* hash indexes over pool and syms; see find_lit() */
+  uint16_t *sym_index;
+  uint32_t lit_index_capa, sym_index_capa;
   mrc_irep **reps;
   struct mrc_irep_catch_handler *catch_table;
   uint32_t pcapa, scapa, rcapa;
@@ -183,6 +186,8 @@ scope_unwind(mrc_codegen_scope *s)
         mrc_free(s->c, s->pool);
       }
       mrc_free(s->c, s->syms);
+      mrc_free(s->c, s->lit_index);
+      mrc_free(s->c, s->sym_index);
       mrc_free(s->c, s->catch_table);
       if (s->reps) {
         /* Compiler ireps are singly owned (refcnt is only ever set to 1), so
@@ -1252,6 +1257,9 @@ scope_finish(mrc_codegen_scope *s)
   s->pool = NULL;
   irep->syms = (const mrc_sym *)simple_realloc(s->c, s->syms, sizeof(mrc_sym)*irep->slen);
   s->syms = NULL;
+  mrc_free(s->c, s->lit_index);
+  mrc_free(s->c, s->sym_index);
+  s->lit_index = s->sym_index = NULL;
   irep->reps = (const mrc_irep **)simple_realloc(s->c, s->reps, sizeof(mrc_irep *)*irep->rlen);
   s->reps = NULL;
   if (s->filename) {
@@ -1291,41 +1299,157 @@ lit_pool_extend(mrc_codegen_scope *s)
   return pv;
 }
 
+/* gcc -O3 copies the functions below into one another, which costs about 600
+   bytes and brings no speed. */
+#if defined(__GNUC__) || defined(__clang__)
+#define LIT_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define LIT_NOINLINE __declspec(noinline)
+#else
+#define LIT_NOINLINE
+#endif
+
+/* An entry of the pool, or a symbol in the shape of one. */
+static LIT_NOINLINE mrc_pool_value
+lit_entry(mrc_codegen_scope *s, mrc_bool sym, int i)
+{
+  if (!sym) return s->pool[i];
+  mrc_pool_value v = {IREP_TT_INT32, {0}};
+  v.u.i32 = (int32_t)s->syms[i];
+  return v;
+}
+
+/* The bytes that tell a literal from others with the same tt. */
+static LIT_NOINLINE const char*
+lit_bytes(const mrc_pool_value *v, size_t *len)
+{
+  switch (v->tt) {
+  case IREP_TT_INT32:
+    *len = sizeof(v->u.i32);
+    return (const char*)&v->u;
+  case IREP_TT_INT64:
+    *len = sizeof(v->u.i64);
+    return (const char*)&v->u;
+#ifndef MRC_NO_FLOAT
+  case IREP_TT_FLOAT:
+    *len = sizeof(v->u.f);
+    return (const char*)&v->u;
+#endif
+  case IREP_TT_BIGINT:
+    *len = (size_t)(uint8_t)v->u.str[0] + 2;
+    break;
+  default:                      /* a string */
+    *len = v->tt >> 2;
+    break;
+  }
+  return v->u.str;
+}
+
+static LIT_NOINLINE uint32_t
+lit_hash(const mrc_pool_value *v)
+{
+  size_t len;
+  const char *p = lit_bytes(v, &len);
+  uint32_t h = v->tt;
+
+  while (len--) h = (h ^ (uint8_t)*p++) * 16777619u;   /* FNV-1a */
+  return h ^ h >> 16;
+}
+
+#define LIT_INDEX_MIN 64
+
+/* The index of `key` among the n entries of the pool (or of the symbols), or
+   -1, and then the caller appends it.  A scan of the entries makes a scope
+   with many literals quadratic, so past LIT_INDEX_MIN they are looked up in a
+   hash table of entry numbers + 1 (at most 0xffff), at most half full. */
+static LIT_NOINLINE int
+find_lit(mrc_codegen_scope *s, mrc_bool sym, const mrc_pool_value *key)
+{
+  uint16_t **index = sym ? &s->sym_index : &s->lit_index;
+  uint32_t *capa = sym ? &s->sym_index_capa : &s->lit_index_capa;
+  uint32_t n = sym ? s->irep->slen : s->irep->plen;
+  uint32_t pos = 0, i;
+  size_t len, elen;
+  const char *p = lit_bytes(key, &len);
+  mrc_pool_value e;
+
+  if (n >= LIT_INDEX_MIN) {
+    if (n * 2 >= *capa) {
+      uint32_t c = *capa ? *capa * 2 : LIT_INDEX_MIN * 4;
+      *index = (uint16_t*)mrc_realloc(s->c, *index, sizeof(uint16_t) * c);
+      memset(*index, 0, sizeof(uint16_t) * c);
+      *capa = c;
+      for (i=0; i<n; i++) {
+        e = lit_entry(s, sym, i);
+        for (pos = lit_hash(&e); (*index)[pos & (c-1)]; pos++)
+          ;
+        (*index)[pos & (c-1)] = (uint16_t)(i + 1);
+      }
+    }
+    pos = lit_hash(key);
+  }
+  for (i=0; ; i++, pos++) {
+    uint32_t k = i;
+    if (n >= LIT_INDEX_MIN) {
+      uint16_t *slot = &(*index)[pos & (*capa-1)];
+      if (*slot == 0) {
+        *slot = (uint16_t)(n + 1);
+        return -1;
+      }
+      k = *slot - 1;
+    }
+    else if (i == n) return -1;
+    e = lit_entry(s, sym, k);
+    /* an empty string may be NULL, which memcmp() must not get */
+    if (e.tt == key->tt) {
+      const char *q = lit_bytes(&e, &elen);
+      if (elen == len && (len == 0 || memcmp(q, p, len) == 0)) return (int)k;
+    }
+  }
+}
+
+static LIT_NOINLINE int
+new_lit(mrc_codegen_scope *s, const mrc_pool_value *key)
+{
+  int i = find_lit(s, FALSE, key);
+  if (i >= 0) return i;
+
+  mrc_pool_value *pv = lit_pool_extend(s);
+  size_t len;
+  const char *p = lit_bytes(key, &len);
+
+  *pv = *key;
+  if (p != (const char*)&key->u) {
+    pv->u.str = NULL;           /* for scope_unwind() if this fails */
+    char *buf = (char*)mrc_realloc(s->c, NULL, len+1);
+    if (len) memcpy(buf, p, len);   /* p may be NULL for an empty literal */
+    buf[len] = '\0';
+    pv->u.str = buf;
+  }
+  return s->irep->plen - 1;
+}
+
 #ifndef MRC_NO_FLOAT
 static int
 new_lit_float(mrc_codegen_scope *s, mrc_float num)
 {
-  int i;
-  mrc_pool_value *pv;
-
-  for (i=0; i<s->irep->plen; i++) {
-    mrc_float f;
-    pv = &s->pool[i];
-    if (pv->tt != IREP_TT_FLOAT) continue;
-    f = pv->u.f;
-    if (f == num && !signbit(f) == !signbit(num)) return i;
-  }
-
-  pv = lit_pool_extend(s);
-
-  pv->tt = IREP_TT_FLOAT;
-  pv->u.f = num;
-
-  return i;
+  mrc_pool_value v = {IREP_TT_FLOAT, {0}};
+  v.u.f = num;
+  return new_lit(s, &v);
 }
 #endif
 
 static int
 new_sym(mrc_codegen_scope *s, mrc_sym sym)
 {
-  int i, len;
+  mrc_pool_value v = {IREP_TT_INT32, {0}};
+  int i;
 
   mrc_assert(s->irep);
 
-  len = s->irep->slen;
-  for (i=0; i<len; i++) {
-    if (s->syms[i] == sym) return i;
-  }
+  v.u.i32 = (int32_t)sym;
+  i = find_lit(s, TRUE, &v);
+  if (i >= 0) return i;
   {
     /* The dump writes a symbol name's length in 16 bits, and then walks the
        cursor by the truncated count while copying the name in full, so a
@@ -1461,46 +1585,26 @@ dispatch_linked(mrc_codegen_scope *s, uint32_t pos)
 static int
 new_litbint(mrc_codegen_scope *s, const char *p, int base, mrc_bool neg)
 {
-  int i;
-  size_t plen;
-  mrc_pool_value *pv;
+  size_t plen = strlen(p);
+  char buf[2+255];
+  mrc_pool_value v = {IREP_TT_BIGINT, {0}};
 
-  plen = strlen(p);
   if (plen > 255) {
     codegen_error(s, "integer too big");
   }
-  for (i=0; i<s->irep->plen; i++) {
-    size_t len;
-    pv = &s->pool[i];
-    if (pv->tt != IREP_TT_BIGINT) continue;
-    len = pv->u.str[0];
-    /* str[1] encodes the sign as -base for negative values, so compare the
-       signed base; otherwise a negative literal would dedup onto a positive
-       one of the same magnitude and lose its sign. */
-    if (len == plen && pv->u.str[1] == (neg ? -base : base) && memcmp(pv->u.str+2, p, len) == 0)
-      return i;
-  }
-
-  pv = lit_pool_extend(s);
-
-  char *buf;
-  pv->tt = IREP_TT_BIGINT;
-  buf = (char*)mrc_realloc(s->c, NULL, plen+3);
+  /* The base is negative for a negative literal, so the sign is a part of
+     what new_lit() compares. */
   buf[0] = (char)plen;
-  if (neg) buf[1] = -base;
-  else buf[1] = base;
+  buf[1] = (char)(neg ? -base : base);
   memcpy(buf+2, p, plen);
-  buf[plen+2] = '\0';
-  pv->u.str = buf;
-
-  return i;
+  v.u.str = buf;
+  return new_lit(s, &v);
 }
 
 static int
 new_lit_str(mrc_codegen_scope *s, const char *str, mrc_int len)
 {
-  int i;
-  mrc_pool_value *pv;
+  mrc_pool_value v = {0};
 
   /* The dump writes a pool string's length in 16 bits, so a longer one is
      recorded truncated while its bytes are written in full, and every field
@@ -1508,27 +1612,9 @@ new_lit_str(mrc_codegen_scope *s, const char *str, mrc_int len)
   if (len > UINT16_MAX) {
     codegen_error(s, "string literal too long");
   }
-  for (i=0; i<s->irep->plen; i++) {
-    pv = &s->pool[i];
-    if (pv->tt & IREP_TT_NFLAG) continue;
-    mrc_int plen = pv->tt>>2;
-    if (len != plen) continue;
-    /* plen==0 means both are empty; skip memcmp so a NULL str (empty string
-       literal) is not passed to its nonnull argument (UB clang miscompiles). */
-    if (plen == 0 || memcmp(pv->u.str, str, plen) == 0)
-      return i;
-  }
-
-  pv = lit_pool_extend(s);
-
-  char *p;
-  pv->tt = (uint32_t)(len<<2) | IREP_TT_STR;
-  p = (char*)mrc_realloc(s->c, NULL, len+1);
-  if (len) memcpy(p, str, len);   /* str may be NULL for an empty literal */
-  p[len] = '\0';
-  pv->u.str = p;
-
-  return i;
+  v.tt = (uint32_t)(len<<2) | IREP_TT_STR;
+  v.u.str = str;
+  return new_lit(s, &v);
 }
 
 static int
@@ -1540,33 +1626,14 @@ new_lit_cstr(mrc_codegen_scope *s, const char *str)
 static int
 new_lit_int(mrc_codegen_scope *s, mrc_int num)
 {
-  int i;
-  mrc_pool_value *pv;
-
-  for (i=0; i<s->irep->plen; i++) {
-    pv = &s->pool[i];
-    if (pv->tt == IREP_TT_INT32) {
-      if (num == pv->u.i32) return i;
-    }
-#ifdef MRC_64BIT
-    else if (pv->tt == IREP_TT_INT64) {
-      if (num == pv->u.i64) return i;
-    }
-    continue;
-#endif
-  }
-
-  pv = lit_pool_extend(s);
-
 #ifdef MRC_INT64
-  pv->tt = IREP_TT_INT64;
-  pv->u.i64 = num;
+  mrc_pool_value v = {IREP_TT_INT64, {0}};
+  v.u.i64 = num;
 #else
-  pv->tt = IREP_TT_INT32;
-  pv->u.i32 = num;
+  mrc_pool_value v = {IREP_TT_INT32, {0}};
+  v.u.i32 = num;
 #endif
-
-  return i;
+  return new_lit(s, &v);
 }
 
 static int
@@ -2387,6 +2454,7 @@ gen_assignment(mrc_codegen_scope *s, mrc_node *tree, mrc_node *rhs, int sp, int 
       break;
     }
     case PM_CONSTANT_PATH_WRITE_NODE:
+    case PM_CONSTANT_PATH_TARGET_NODE:
       break;
     default:
     {
@@ -2427,7 +2495,6 @@ gen_assignment(mrc_codegen_scope *s, mrc_node *tree, mrc_node *rhs, int sp, int 
       break;
     }
     case PM_CONSTANT_PATH_WRITE_NODE:
-    case PM_CONSTANT_PATH_TARGET_NODE:
     {
       CAST(constant_path_write);
       if (sp) {
@@ -2450,6 +2517,24 @@ gen_assignment(mrc_codegen_scope *s, mrc_node *tree, mrc_node *rhs, int sp, int 
       }
       pop_n(2);
       genop_2(s, OP_SETMCNST, sp, idx);
+      break;
+    }
+    case PM_CONSTANT_PATH_TARGET_NODE:
+    {
+      CAST(constant_path_target);
+      /* OP_SETMCNST takes the value, which lives in sp, and next to it what
+         the path is looked up in */
+      genop_2(s, OP_MOVE, cursp(), sp);
+      push();
+      if (cast->parent) {
+        codegen(s, cast->parent, VAL);
+      }
+      else {
+        genop_1(s, OP_OCLASS, cursp());
+        push();
+      }
+      pop_n(2);
+      genop_2(s, OP_SETMCNST, cursp(), new_sym(s, cast->name));
       break;
     }
     case PM_GLOBAL_VARIABLE_WRITE_NODE:
@@ -2996,6 +3081,31 @@ gen_aref_scratch(mrc_codegen_scope *s, int len)
   return scratch;
 }
 
+/* The mrbc a build makes for itself has neither target macro set, and compiles
+   for mruby. */
+#if defined(MRB_USE_TO_ARY) && !defined(MRC_TARGET_MRUBYC)
+# define MRC_CALL_TO_ARY
+#endif
+
+#ifdef MRC_CALL_TO_ARY
+/* Leave the array that the value at `rhs` stands for in cursp(): what its
+   `to_ary` answers, or the value itself. `Object` takes the call, as the
+   value may be a BasicObject. */
+static void
+gen_masgn_ary(mrc_codegen_scope *s, int rhs)
+{
+  static const char mid[] = "__masgn_ary";
+  int reg = cursp();
+
+  genop_1(s, OP_OCLASS, reg);
+  push();
+  gen_move(s, cursp(), rhs, 1);
+  push(); push(); pop();        /* argument and block slot */
+  pop(); pop();
+  genop_3(s, OP_SEND, reg, new_sym(s, nsym(s->c->p, (const uint8_t*)mid, sizeof(mid)-1)), 1);
+}
+#endif
+
 static void
 gen_massignment(mrc_codegen_scope *s, mrc_node *tree, int rhs, int val)
 {
@@ -3005,6 +3115,7 @@ gen_massignment(mrc_codegen_scope *s, mrc_node *tree, int rhs, int val)
   int base = rhs; /* the array the index below counts from */
   int idx = 0;    /* how far into `base` the pre targets have come */
   int scratch;
+  int held = 0;   /* registers taken for the converted array */
 
   /* The post count is the third operand of OP_APOST and cannot be rebased
      away: whether the post targets are filled from the front or from the back
@@ -3013,6 +3124,11 @@ gen_massignment(mrc_codegen_scope *s, mrc_node *tree, int rhs, int val)
   if (255 < post) {
     codegen_error(s, "too many post-splat assignment targets");
   }
+#ifdef MRC_CALL_TO_ARY
+  gen_masgn_ary(s, rhs);
+  base = cursp();
+  push(); held = 1;             /* kept until the targets are filled */
+#endif
   scratch = gen_aref_scratch(s, n);
   if (0 < n) { /* pre */
     for (int i = 0; i < n; i++) {
@@ -3049,6 +3165,8 @@ gen_massignment(mrc_codegen_scope *s, mrc_node *tree, int rhs, int val)
       pop();
       scratch = -1;
     }
+    pop_n(held);
+    held = 0;
     if (val) {
       gen_move(s, cursp(), rhs, 0);
     }
@@ -3056,6 +3174,7 @@ gen_massignment(mrc_codegen_scope *s, mrc_node *tree, int rhs, int val)
   if (0 <= scratch) {
     pop();
   }
+  pop_n(held);
 }
 
 /* Fail the match unless `value` answers `===` for the value at `target`: the
