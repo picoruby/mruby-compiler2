@@ -568,19 +568,12 @@ scope_new(mrc_ccontext *c, mrc_codegen_scope *prev, mrc_constant_id_list *nlv)
   s->scapa = 256;
   s->syms = (mrc_sym *)mrc_malloc(c, sizeof(mrc_sym)*s->scapa);
   if (nlv == NULL) {
-    /* for-loop scope: empty lv so search_upvar skips this scope,
-       but mirror parent's register layout */
+    /* for-loop scope: it has no locals, so search_upvar skips it, and so do
+       eval and Binding, which read the names from the irep */
     s->lv = NULL;
-    s->sp = prev->nlocals;
+    s->sp += 1; /* add self */
     s->nlocals = s->nregs = s->sp;
-    if (prev->irep->lv) {
-      size_t lv_size = sizeof(mrc_sym) * (s->nlocals - 1);
-      s->irep->lv = (mrc_sym *)mrc_malloc(c, lv_size);
-      memcpy(s->irep->lv, prev->irep->lv, lv_size);
-    }
-    else {
-      s->irep->lv = NULL;
-    }
+    s->irep->lv = NULL;
   }
   else {
     if (nlv->size >= UINT8_MAX) {
@@ -6877,6 +6870,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       if (fail_pos != JMPLINK_START) dispatch_linked(s, fail_pos);
       genop_1(s, OP_LOADFALSE, cursp());
       genop_1(s, OP_MATCHERR, cursp());
+      push(); pop();            /* count the register in nregs */
       dispatch(s, ok);
       pop();
       if (val) {
@@ -6965,6 +6959,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
         /* No pattern matched: raise NoMatchingPatternError */
         genop_1(s, OP_LOADFALSE, cursp());
         genop_1(s, OP_MATCHERR, cursp());
+        push(); pop();            /* count the register in nregs */
       }
 
       /* Dispatch all end jumps */
@@ -7501,6 +7496,9 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       pop();
       dispatch(s, noexc);
       if (cast->else_clause) {
+        /* the rescue clauses end here: a `retry` in the else clause is that
+           of a rescue outside of this begin */
+        lp->type = LOOP_BEGIN;
         codegen(s, (mrc_node *)cast->else_clause, val);
       }
       else if (val) {
