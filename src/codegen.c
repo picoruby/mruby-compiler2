@@ -105,6 +105,14 @@ struct loopinfo {
   struct loopinfo *prev;
 };
 
+/* A jump, or a chain of jumps to one place, that waits for its destination */
+struct pending_jump {
+  uint32_t pos;                 /* what genjmp() answered for it */
+  uint32_t last;                /* the operand the chain goes on from, which is
+                                   another one once the jump is relayed */
+  uint32_t first;               /* the operand farthest back */
+};
+
 typedef struct scope {
   mrc_pool *mpool; // -> *page
 
@@ -116,11 +124,15 @@ typedef struct scope {
   uint32_t pc;
   uint32_t lastpc;
   uint32_t lastlabel;
+  uint32_t knownpc;             /* where an instruction starts; see mrc_prev_pc() */
   uint16_t ainfo:15;
   mrc_bool mscope:1;
   uint32_t aspec;               /* the operand of this scope's `OP_ENTER` */
 
   struct loopinfo *loop;
+  struct pending_jump *jumps;
+  uint16_t njumps, jcapa;
+  uint32_t relay_pc;            /* where to look at the jumps again */
   const char *filename;
   uint16_t lineno;
   const uint8_t *loc;           /* start of the node being compiled */
@@ -749,15 +761,26 @@ static uint8_t mrc_insn_size3[] = {
 #undef BSS
 #undef OPCODE
 
+#define pc_addr(s) &((s)->iseq[(s)->pc])
+#define addr_pc(s, addr) (uint32_t)((addr) - s->iseq)
+#define rewind_pc(s) s->pc = s->lastpc
+
+/* The instruction before the one at pc. It has to be found from the front, so
+   the search goes on from a place an earlier one came by, or a long program
+   would take quadratic time. That place is some instructions back: what is
+   behind it may be taken back and written anew, what is before it is not. */
 static const mrc_code*
 mrc_prev_pc(mrc_codegen_scope *s, const mrc_code *pc)
 {
   const mrc_code *prev_pc = NULL;
-  const mrc_code *i = s->iseq;
+  const mrc_code *i;
 
+  if (s->iseq + s->knownpc >= pc) s->knownpc = 0;
+  i = s->iseq + s->knownpc;
   while (i<pc) {
     uint8_t insn = i[0];
     prev_pc = i;
+    if (pc - i > 32) s->knownpc = addr_pc(s, i);
     switch (insn) {
     case OP_EXT1:
       i += mrc_insn_size1[i[1]] + 1;
@@ -775,10 +798,6 @@ mrc_prev_pc(mrc_codegen_scope *s, const mrc_code *pc)
   }
   return prev_pc;
 }
-
-#define pc_addr(s) &((s)->iseq[(s)->pc])
-#define addr_pc(s, addr) (uint32_t)((addr) - s->iseq)
-#define rewind_pc(s) s->pc = s->lastpc
 
 static struct mrc_insn_data
 mrc_last_insn(mrc_codegen_scope *s)
@@ -847,17 +866,52 @@ no_peephole(mrc_codegen_scope *s)
 
 #define JMPLINK_START UINT32_MAX
 
+/* A jump is relayed once it is this long, so that there is room left for the
+   code of a node that is not made of others. */
+#define JMP_RELAY_DISTANCE 0x7000
+
+static struct pending_jump*
+find_jump(mrc_codegen_scope *s, uint32_t pos)
+{
+  for (int i = s->njumps-1; i >= 0; i--) {
+    if (s->jumps[i].pos == pos) return &s->jumps[i];
+  }
+  return NULL;
+}
+
+static void
+add_jump(mrc_codegen_scope *s, uint32_t pos, uint32_t first)
+{
+  if (s->njumps == s->jcapa) {
+    uint16_t capa = s->jcapa ? s->jcapa * 2 : 16;
+    s->jumps = (struct pending_jump*)codegen_realloc(s, s->jumps,
+      sizeof(struct pending_jump)*s->jcapa, sizeof(struct pending_jump)*capa);
+    s->jcapa = capa;
+  }
+  if (s->njumps == 0) s->relay_pc = first + JMP_RELAY_DISTANCE;
+  struct pending_jump *j = &s->jumps[s->njumps++];
+  j->pos = j->last = pos;
+  j->first = first;
+}
+
 static void
 gen_jmpdst(mrc_codegen_scope *s, uint32_t pc)
 {
+  struct pending_jump *j;
+
   /* A jump that starts a link chain has no destination yet. Its operand is
      the end-of-chain marker 0, which dispatch() reads as such; a link always
      points back to an earlier operand, so it never encodes as 0. Encoding
      the marker as a jump to address 0 instead made every new chain fail
      with "too big jump offset" once the code passed 32KB. */
   if (pc == JMPLINK_START) {
+    add_jump(s, s->pc, s->pc);
     gen_S(s, 0);
     return;
+  }
+  if ((j = find_jump(s, pc)) != NULL) {
+    pc = j->last;
+    j->pos = j->last = s->pc;
   }
   uint32_t pos2 = s->pc+2;
   int32_t off = pc - pos2;
@@ -875,7 +929,14 @@ genjmp(mrc_codegen_scope *s, mrc_code i, uint32_t pc)
 
   genop_0(s, i);
   pos = s->pc;
-  gen_jmpdst(s, pc);
+  if (i == OP_JMPUW && pc == JMPLINK_START) {
+    /* `break` runs the `ensure` clauses between it and its destination, so it
+       cannot stop on the way */
+    gen_S(s, 0);
+  }
+  else {
+    gen_jmpdst(s, pc);
+  }
   return pos;
 }
 
@@ -1543,16 +1604,14 @@ gen_binop(mrc_codegen_scope *s, mrc_sym op, uint16_t dst)
   }
 }
 
-#define JMPLINK_START UINT32_MAX
-
+/* Let a jump go to the current pc, and answer the next one of its chain, or
+   0 at the end. */
 static uint32_t
-dispatch(mrc_codegen_scope *s, uint32_t pos0)
+patch_jump(mrc_codegen_scope *s, uint32_t pos0)
 {
   int32_t pos1;
   int32_t offset;
   int16_t newpos;
-
-  if (pos0 == JMPLINK_START) return 0;
 
   pos1 = pos0 + 2;
   offset = s->pc - pos1;
@@ -1566,6 +1625,19 @@ dispatch(mrc_codegen_scope *s, uint32_t pos0)
   return pos1+newpos;
 }
 
+static uint32_t
+dispatch(mrc_codegen_scope *s, uint32_t pos0)
+{
+  struct pending_jump *j;
+
+  if (pos0 == JMPLINK_START) return 0;
+  if ((j = find_jump(s, pos0)) != NULL) {
+    pos0 = j->last;
+    *j = s->jumps[--s->njumps];
+  }
+  return patch_jump(s, pos0);
+}
+
 static void
 dispatch_linked(mrc_codegen_scope *s, uint32_t pos)
 {
@@ -1574,6 +1646,35 @@ dispatch_linked(mrc_codegen_scope *s, uint32_t pos)
     pos = dispatch(s, pos);
     if (pos==0) break;
   }
+}
+
+/* The operand of a jump has 16 bits.  Before a jump that still waits for its
+   destination gets too long, let it go to another jump here, which waits in
+   its place. */
+static void
+relay_jumps(mrc_codegen_scope *s)
+{
+  uint32_t first = s->pc;
+
+  for (int i = 0; i < s->njumps; i++) {
+    if (s->jumps[i].first < first) first = s->jumps[i].first;
+  }
+  if (s->pc - first >= JMP_RELAY_DISTANCE) {
+    genop_0(s, OP_JMP);         /* over the jumps below */
+    uint32_t over = s->pc;
+    gen_S(s, 0);
+    for (int i = 0; i < s->njumps; i++) {
+      struct pending_jump *j = &s->jumps[i];
+      uint32_t pos = j->last;
+      while (pos != 0) pos = patch_jump(s, pos);
+      genop_0(s, OP_JMP);
+      j->first = j->last = s->pc;
+      gen_S(s, 0);
+    }
+    patch_jump(s, over);
+    first = s->pc;
+  }
+  s->relay_pc = first + JMP_RELAY_DISTANCE;
 }
 
 static int
@@ -3370,6 +3471,7 @@ codegen_pattern(mrc_codegen_scope *s, mrc_node *pattern, int target, uint32_t *f
     s->rlev = rlev;
     codegen_error(s, "too complex pattern");
   }
+  if (s->pc >= s->relay_pc) relay_jumps(s);
   codegen_pattern_1(s, pattern, target, fail_pos, known_array_len, cache);
   s->rlev = rlev;
 }
@@ -3535,6 +3637,10 @@ codegen_pattern_1(mrc_codegen_scope *s, mrc_node *pattern, int target, uint32_t 
         s->iseq[left_fail - 2] = OP_JMPIF;
         /* Clear offset to mark end of success chain */
         emit_S(s, left_fail, 0);
+        struct pending_jump *j = find_jump(s, left_fail);
+        uint32_t first = j->first;
+        j->first = left_fail;
+        if (prev_link != JMPLINK_START) add_jump(s, prev_link, first);
         success_pos = left_fail;
         /* Continue with remaining fail chain */
         left_fail = prev_link;
@@ -5431,25 +5537,13 @@ codegen_defined(mrc_codegen_scope *s, mrc_node *value, int val)
   s->rlev = rlev;
 }
 
+/* Go on to the file and the line a node is in. */
 static void
-codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
+start_node(mrc_codegen_scope *s, mrc_node *tree)
 {
-  int rlev = s->rlev;
-
-  if (!tree) {
-    if (val) {
-      genop_1(s, OP_LOADNIL, cursp());
-      push();
-    }
-    return;
-  }
-
-  s->rlev++;
-  if (s->rlev > MRC_CODEGEN_LEVEL_MAX) {
-    codegen_error(s, "too complex expression");
-  }
   uint32_t token_pos = tree->location.start;
 
+  if (s->pc >= s->relay_pc) relay_jumps(s);
   if (s->filename_index+1 < s->c->filename_table_length) {
     if (s->c->filename_table[s->filename_index+1].start <= token_pos) {
       /* The scope generate_code() starts in emits nothing and has no irep to
@@ -5465,10 +5559,120 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
     }
   }
 
-  int nt = nint(tree);
-
   s->lineno = node_lineno(s->c, tree);
   s->loc = s->c->p->start + tree->location.start;
+}
+
+/* `a && b` and `a || b`.  With `left_ready` the left side has been evaluated
+   already and sits at cursp()-1. */
+static void
+gen_and_or(mrc_codegen_scope *s, mrc_node *tree, int val, int left_ready)
+{
+  mrc_bool and_p = nint(tree) == PM_AND_NODE;
+  mrc_node *left = and_p ? ((pm_and_node_t *)tree)->left : ((pm_or_node_t *)tree)->left;
+  mrc_node *right = and_p ? ((pm_and_node_t *)tree)->right : ((pm_or_node_t *)tree)->right;
+
+  if (and_p ? true_always(left) : false_always(left)) {
+    codegen(s, right, val);
+    return;
+  }
+  if (and_p ? false_always(left) : true_always(left)) {
+    codegen(s, left, val);
+    return;
+  }
+  if (!left_ready) codegen(s, left, VAL);
+  pop();
+  uint32_t pos = genjmp2_0(s, and_p ? OP_JMPNOT : OP_JMPIF, cursp(), val);
+  codegen(s, right, val);
+  dispatch(s, pos);
+}
+
+static void
+gen_link(mrc_codegen_scope *s, mrc_node *tree, int val, int ready)
+{
+  if (nint(tree) == PM_CALL_NODE) {
+    gen_call(s, tree, val, (tree->flags & PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) ? 1 : 0, ready);
+  }
+  else {
+    gen_and_or(s, tree, val, ready);
+  }
+}
+
+/* The receiver of a call and the left side of `&&` and `||`, if that is a
+   call, `&&` or `||` as well. */
+static mrc_node*
+previous_link(mrc_node *tree)
+{
+  mrc_node *t;
+
+  switch (nint(tree)) {
+  case PM_CALL_NODE:
+    if (tree->flags & PM_CALL_NODE_FLAGS_ATTRIBUTE_WRITE) return NULL;
+    t = ((pm_call_node_t *)tree)->receiver;
+    break;
+  case PM_AND_NODE:
+    t = ((pm_and_node_t *)tree)->left;
+    break;
+  default:
+    t = ((pm_or_node_t *)tree)->left;
+    break;
+  }
+  if (t == NULL) return NULL;
+  switch (nint(t)) {
+  case PM_CALL_NODE: case PM_AND_NODE: case PM_OR_NODE:
+    return t;
+  default:
+    return NULL;
+  }
+}
+
+/* `a.b.c`, `a + b + c` and `a && b && c` nest as deep as they are long, each
+   link in the one after it.  So they are generated in a loop from the first
+   link, without a limit on their length. */
+static void
+gen_chain(mrc_codegen_scope *s, mrc_node *tree, int val)
+{
+  mrc_node *buf[8], **links = buf;
+  size_t n = 0;
+
+  for (mrc_node *t = previous_link(tree); t; t = previous_link(t)) n++;
+  if (n > sizeof(buf)/sizeof(buf[0])) {
+    links = (mrc_node **)codegen_palloc(s, sizeof(mrc_node *)*n);
+  }
+  n = 0;
+  for (mrc_node *t = previous_link(tree); t; t = previous_link(t)) {
+    start_node(s, t);
+    links[n++] = t;
+  }
+  for (size_t i = n; i > 0; i--) {
+    gen_link(s, links[i-1], VAL, i < n);
+  }
+  gen_link(s, tree, val, n > 0);
+}
+
+static void
+codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
+{
+  int rlev = s->rlev;
+  uint32_t ends = JMPLINK_START; /* the jumps to the end of if ... elsif ... */
+
+  if (!tree) {
+    if (val) {
+      genop_1(s, OP_LOADNIL, cursp());
+      push();
+    }
+    return;
+  }
+
+  s->rlev++;
+  if (s->rlev > MRC_CODEGEN_LEVEL_MAX) {
+    codegen_error(s, "too complex expression");
+  }
+
+ again:
+  start_node(s, tree);
+
+  int nt = nint(tree);
 
   switch (nt) {
     case PM_PROGRAM_NODE: {
@@ -5582,7 +5786,10 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       int rhs = cursp();
       int held = rhs - ops;
 
-      if (!val && nint((mrc_node *)t) == PM_ARRAY_NODE && !(t->base.flags & PM_ARRAY_NODE_FLAGS_CONTAINS_SPLAT) ) {
+      /* How many values the rest gets is the third operand of OP_ARRAY2, a byte.
+         With more of them, all the values go into an array first. */
+      if (!val && nint((mrc_node *)t) == PM_ARRAY_NODE && !(t->base.flags & PM_ARRAY_NODE_FLAGS_CONTAINS_SPLAT) &&
+          (!cast->rest || t->elements.size <= 255 + cast->lefts.size + cast->rights.size)) {
         /* fixed rhs */
         for (size_t i = 0; i < t->elements.size; i++) {
           codegen(s, t->elements.nodes[i], VAL);
@@ -5929,7 +6136,7 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
         pos = genjmp2_0(s, op_jmp, cursp(), val);
         codegen(s, value, VAL);
         pop();
-        dispatch(s, pos);
+        new_label(s);           /* the value is read twice, here and by []= */
       }
       if (val && vsp >= 0) {
         gen_move(s, vsp, cursp(), 0);
@@ -6124,9 +6331,10 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
     break;
   }
     case PM_CALL_NODE:
+    case PM_AND_NODE:
+    case PM_OR_NODE:
     {
-      CAST(call);
-      gen_call(s, tree, val, (cast->base.flags & PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) ? 1 : 0, 0);
+      gen_chain(s, tree, val);
       break;
     }
     case PM_ARRAY_NODE:
@@ -6602,10 +6810,13 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
         codegen(s, statements, val);
         if (val) pop();
         if (subsequent || val) {
-          pos2 = genjmp_0(s, OP_JMP);
+          ends = genjmp(s, OP_JMP, ends);
           dispatch(s, pos1);
-          codegen(s, subsequent, val);
-          dispatch(s, pos2);
+          if (subsequent) {     /* an `elsif` is not nested in the `if` */
+            tree = subsequent;
+            goto again;
+          }
+          codegen(s, NULL, val);
         }
         else {
           dispatch(s, pos1);
@@ -6613,14 +6824,10 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
       }
       else {                   /* empty then-part */
         if (subsequent) {
-          if (nil_p) {
-            pos1 = genjmp2_0(s, OP_JMPNIL, cursp(), val);
-          }
-          else {
-            pos1 = genjmp2_0(s, OP_JMPIF, cursp(), val);
-          }
-          codegen(s, subsequent, val);
-          dispatch(s, pos1);
+          pos1 = genjmp2(s, nil_p ? OP_JMPNIL : OP_JMPIF, cursp(), ends, val);
+          if (pos1 != JMPLINK_START) ends = pos1;
+          tree = subsequent;
+          goto again;
         }
         else if (val && !nil_p) {
           genop_1(s, OP_LOADNIL, cursp());
@@ -6633,44 +6840,6 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
     {
       CAST(else);
       codegen(s, (mrc_node *)cast->statements, val);
-      break;
-    }
-    case PM_AND_NODE:
-    {
-      CAST(and);
-      uint32_t pos;
-      if (true_always(cast->left)) {
-        codegen(s, cast->right, val);
-        goto exit;
-      }
-      if (false_always(cast->left)) {
-        codegen(s, cast->left, val);
-        goto exit;
-      }
-      codegen(s, cast->left, VAL);
-      pop();
-      pos = genjmp2_0(s, OP_JMPNOT, cursp(), val);
-      codegen(s, cast->right, val);
-      dispatch(s, pos);
-      break;
-    }
-    case PM_OR_NODE:
-    {
-      CAST(or);
-      uint32_t pos;
-      if (true_always(cast->left)) {
-        codegen(s, cast->left, val);
-        goto exit;
-      }
-      if (false_always(cast->left)) {
-        codegen(s, cast->right, val);
-        goto exit;
-      }
-      codegen(s, cast->left, VAL);
-      pop();
-      pos = genjmp2_0(s, OP_JMPIF, cursp(), val);
-      codegen(s, cast->right, val);
-      dispatch(s, pos);
       break;
     }
     case PM_PARENTHESES_NODE:
@@ -7762,5 +7931,6 @@ codegen(mrc_codegen_scope *s, mrc_node *tree, int val)
     }
   }
  exit:
+  dispatch_linked(s, ends);
   s->rlev = rlev;
 }
